@@ -7,9 +7,14 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <conio.h>
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+#else
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
 #endif
 
 #define MAX_PROFILES 100
@@ -603,6 +608,7 @@ invalid_line:
 }
 
 static int read_menu_choice(int max_choice);
+static int select_menu(const char *title, const char *const *labels, const int *values, int count, int initial);
 static void show_dashboard(void);
 static int record_visit(const char *patient_id, int baseline, int selection);
 
@@ -644,26 +650,34 @@ static int read_measurements(HealthRecord *record)
 
 static int select_measurements(void)
 {
-    puts("1) CBC results");
-    puts("2) Vital signs");
-    puts("3) Both vital signs and CBC results");
-    puts("0) Skip entry");
-    return read_menu_choice(3);
+    static const char *const labels[] = {
+        "CBC results",
+        "Vital signs",
+        "Both vital signs and CBC results",
+        "Skip entry"
+    };
+    static const int values[] = {1, 2, 3, 0};
+    return select_menu("Enter measurements", labels, values, 4, 0);
 }
 
 static int record_initial_visit(const char *patient_id)
 {
     int selection = select_measurements();
-    if (selection == 0) return 1;
+    if (selection <= 0) return 1;
     return record_visit(patient_id, 1, selection);
 }
 
 static int read_reference_details(Profile *profile)
 {
+    static const char *const labels[] = {
+        "Male",
+        "Female",
+        "Unknown or prefer not to specify"
+    };
+    static const int values[] = {1, 2, 0};
     if (!read_date("Birthday (YYYY-MM-DD): ", profile->birthday)) return 0;
-    puts("Sex used for CBC reference ranges");
-    puts("1) Male  2) Female  0) Unknown or prefer not to specify");
-    profile->reference_sex = read_menu_choice(2);
+    profile->reference_sex = select_menu("Sex used for CBC reference ranges", labels, values, 3, 0);
+    if (profile->reference_sex < 0) profile->reference_sex = 0;
     return 1;
 }
 
@@ -798,13 +812,16 @@ static int record_visit(const char *patient_id, int baseline, int selection)
 
 static int record_measurements(const char *patient_id)
 {
+    static const char *const phase_labels[] = {
+        "Baseline (first visit)",
+        "Follow-up (later visit)",
+        "Return to patient menu"
+    };
+    static const int phase_values[] = {1, 2, 0};
     int selection = select_measurements();
-    if (selection == 0) return 1;
-    puts("1) Baseline (first visit)");
-    puts("2) Follow-up (later visit)");
-    puts("0) Return to patient menu");
-    int choice = read_menu_choice(2);
-    if (choice == 0) return 1;
+    if (selection <= 0) return 1;
+    int choice = select_menu("Visit type", phase_labels, phase_values, 3, 0);
+    if (choice <= 0) return 1;
     return record_visit(patient_id, choice == 1, selection);
 }
 
@@ -988,6 +1005,248 @@ static int read_menu_choice(int max_choice)
     }
 }
 
+/* Single-key input for the arrow-key menus. */
+enum {
+    KEY_NONE = 0,
+    KEY_UP = 1000,
+    KEY_DOWN,
+    KEY_ENTER,
+    KEY_ABORT
+};
+
+static int terminal_ready = -1; /* -1 = not probed yet, 0 = not interactive, 1 = arrow keys usable */
+static int input_ended = 0;
+
+#ifdef _WIN32
+static void enter_raw_mode(void)
+{
+    /* _getch() already reads single keys without echo on a console. */
+}
+
+static void leave_raw_mode(void)
+{
+}
+
+static int keys_available(void)
+{
+    if (input_ended) return 0;
+    if (terminal_ready < 0) {
+        terminal_ready = 0;
+        if (_isatty(_fileno(stdin)) && _isatty(_fileno(stdout))) {
+            HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+            DWORD mode = 0;
+            if (out != INVALID_HANDLE_VALUE && GetConsoleMode(out, &mode)) {
+                /* Let the console interpret the ANSI cursor movements used to redraw menus. */
+                SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+            terminal_ready = 1;
+        }
+    }
+    return terminal_ready;
+}
+
+static int read_key(void)
+{
+    int ch = _getch();
+    if (ch == 0 || ch == 0xE0) {
+        switch (_getch()) {
+        case 72: return KEY_UP;   /* up arrow */
+        case 80: return KEY_DOWN; /* down arrow */
+        default: return KEY_NONE;
+        }
+    }
+    if (ch == 27 && _kbhit()) { /* VT-style ESC [ A / ESC [ B */
+        int a = _getch();
+        if (a == '[' && _kbhit()) {
+            int b = _getch();
+            if (b == 'A') return KEY_UP;
+            if (b == 'B') return KEY_DOWN;
+        }
+        return KEY_NONE;
+    }
+    if (ch == '\r' || ch == '\n') return KEY_ENTER;
+    if (ch == 3) return KEY_ABORT; /* Ctrl+C */
+    return KEY_NONE;
+}
+#else
+static struct termios saved_termios;
+static int raw_mode_active = 0;
+
+static void enter_raw_mode(void)
+{
+    struct termios raw;
+
+    if (raw_mode_active || !isatty(STDIN_FILENO)) return;
+    if (tcgetattr(STDIN_FILENO, &saved_termios) != 0) return;
+    raw = saved_termios;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) raw_mode_active = 1;
+}
+
+static void leave_raw_mode(void)
+{
+    if (raw_mode_active) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &saved_termios);
+        tcflush(STDIN_FILENO, TCIFLUSH); /* drop keys typed while the menu was open */
+        raw_mode_active = 0;
+    }
+}
+
+static int keys_available(void)
+{
+    if (input_ended) return 0;
+    if (terminal_ready < 0) {
+        terminal_ready = (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) ? 1 : 0;
+    }
+    return terminal_ready;
+}
+
+static int read_key(void)
+{
+    unsigned char ch;
+
+    if (read(STDIN_FILENO, &ch, 1) != 1) return KEY_ABORT;
+    if (ch == '\r' || ch == '\n') return KEY_ENTER;
+    if (ch == 3) return KEY_ABORT; /* Ctrl+C */
+    if (ch != 27) return KEY_NONE; /* not an escape sequence */
+    {
+        struct termios t;
+        unsigned char seq[2];
+        int result = KEY_NONE;
+
+        if (tcgetattr(STDIN_FILENO, &t) != 0) return KEY_NONE;
+        t.c_cc[VMIN] = 0;
+        t.c_cc[VTIME] = 1; /* 0.1 s, so a lone Esc key does not block */
+        tcsetattr(STDIN_FILENO, TCSANOW, &t);
+        if (read(STDIN_FILENO, &seq[0], 1) == 1 && seq[0] == '[' &&
+            read(STDIN_FILENO, &seq[1], 1) == 1) {
+            if (seq[1] == 'A') result = KEY_UP;
+            else if (seq[1] == 'B') result = KEY_DOWN;
+        }
+        t.c_cc[VMIN] = 1;
+        t.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &t);
+        return result;
+    }
+}
+#endif
+
+/* BIOS-style full-screen menu helpers. */
+static int terminal_width(void)
+{
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(out, &info)) {
+        int width = info.srWindow.Right - info.srWindow.Left + 1;
+        if (width >= 20) return width;
+    }
+#else
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20) return ws.ws_col;
+#endif
+    return 80;
+}
+
+static void clear_screen(void)
+{
+    fputs("\033[H\033[2J\033[3J", stdout);
+}
+
+/* Clear the terminal and draw one fresh menu screen: a centered inverse-video
+   title bar, horizontally centered option rows, and a key hint at the bottom. */
+static void draw_menu_screen(const char *title, const char *const *labels, int count, int selected)
+{
+    int width = terminal_width();
+    int title_len = (int)strlen(title);
+    int title_pad = (width - title_len) / 2;
+    int i, j;
+
+    clear_screen();
+    if (title_pad < 0) title_pad = 0;
+    fputs("\033[7m", stdout);
+    for (j = 0; j < title_pad; j++) fputc(' ', stdout);
+    fputs(title, stdout);
+    for (j = title_pad + title_len; j < width; j++) fputc(' ', stdout);
+    fputs("\033[0m\n\n", stdout);
+
+    for (i = 0; i < count; i++) {
+        char row[256];
+        int row_len, pad;
+        snprintf(row, sizeof(row), "%s %s", i == selected ? ">" : " ", labels[i]);
+        row_len = (int)strlen(row);
+        pad = (width - row_len) / 2;
+        if (pad < 0) pad = 0;
+        for (j = 0; j < pad; j++) fputc(' ', stdout);
+        if (i == selected) fputs("\033[7m", stdout);
+        fputs(row, stdout);
+        if (i == selected) fputs("\033[0m", stdout);
+        fputc('\n', stdout);
+    }
+
+    {
+        static const char hint[] = "Up/Down: move   Enter: select";
+        int hint_pad = (width - (int)(sizeof(hint) - 1)) / 2;
+        if (hint_pad < 0) hint_pad = 0;
+        fputc('\n', stdout);
+        for (j = 0; j < hint_pad; j++) fputc(' ', stdout);
+        fputs(hint, stdout);
+        fputc('\n', stdout);
+    }
+    fflush(stdout);
+}
+
+/* BIOS-style arrow-key menu: the terminal is cleared and the menu redrawn as a
+   fresh screen for each menu and each cursor move; Up/Down moves, Enter confirms.
+   values[] maps each menu row to the choice code the rest of the program uses.
+   Returns the selected value, or -1 when terminal input has ended.
+   In a non-interactive session (piped input) it falls back to numbered input. */
+static int select_menu(const char *title, const char *const *labels, const int *values, int count, int initial)
+{
+    int selected = initial;
+    int i;
+
+    if (selected < 0 || selected >= count) selected = 0;
+
+    if (!keys_available()) {
+        int choice;
+        for (i = 0; i < count; i++) {
+            printf("%d) %s\n", values[i], labels[i]);
+        }
+        choice = read_menu_choice(count - 1);
+        for (i = 0; i < count; i++) {
+            if (values[i] == choice) return values[i];
+        }
+        return -1;
+    }
+
+    enter_raw_mode();
+    draw_menu_screen(title, labels, count, selected);
+    for (;;) {
+        int key = read_key();
+        if (key == KEY_ABORT) {
+            input_ended = 1;
+            leave_raw_mode();
+            clear_screen();
+            return -1;
+        }
+        if (key == KEY_UP) {
+            selected = (selected + count - 1) % count;
+        } else if (key == KEY_DOWN) {
+            selected = (selected + 1) % count;
+        } else if (key == KEY_ENTER) {
+            leave_raw_mode();
+            clear_screen();
+            return values[selected];
+        } else {
+            continue;
+        }
+        draw_menu_screen(title, labels, count, selected);
+    }
+}
+
 int main(void)
 {
     int running = 1;
@@ -997,8 +1256,9 @@ int main(void)
 
     /* A failed load may leave partial data in memory. Retry from an empty state. */
     while (!load_data()) {
-        puts("1) Retry loading patient data  0) Exit");
-        if (read_menu_choice(1) == 0) return EXIT_SUCCESS;
+        static const char *const labels[] = {"Retry loading patient data", "Exit"};
+        static const int values[] = {1, 0};
+        if (select_menu("Patient data", labels, values, 2, 0) <= 0) return EXIT_SUCCESS;
         memset(profiles, 0, sizeof(profiles));
         profile_count = 0;
         record_count = 0;
@@ -1007,14 +1267,19 @@ int main(void)
     while (running) {
         if (active_profile >= 0) {
             const char *patient_id = profiles[active_profile].id;
+            static const char *const labels[] = {
+                "View vital signs and CBC evaluation",
+                "Enter or update measurements",
+                "View past measurements",
+                "Return to main menu",
+                "Save and exit"
+            };
+            static const int values[] = {1, 2, 3, 4, 0};
+            char title[160];
             int choice;
-            printf("\nPatient record - %s\n", profiles[active_profile].name);
-            puts("1) View vital signs and CBC evaluation");
-            puts("2) Enter or update measurements");
-            puts("3) View past measurements");
-            puts("4) Return to main menu");
-            puts("0) Save and exit");
-            choice = read_menu_choice(4);
+            snprintf(title, sizeof(title), "Patient record - %s", profiles[active_profile].name);
+            choice = select_menu(title, labels, values, 5, 0);
+            if (choice < 0) choice = 0;
             switch (choice) {
             case 1:
                 show_dashboard();
@@ -1033,11 +1298,16 @@ int main(void)
                 break;
             }
         } else {
-            puts("\nMain menu");
-            puts("1) Open a saved patient");
-            puts("2) Register a patient and enter measurements");
-            puts("0) Save and exit");
-            switch (read_menu_choice(2)) {
+            static const char *const labels[] = {
+                "Open a saved patient",
+                "Register a patient and enter measurements",
+                "Save and exit"
+            };
+            static const int values[] = {1, 2, 0};
+            int choice;
+            choice = select_menu("Main menu", labels, values, 3, 0);
+            if (choice < 0) choice = 0;
+            switch (choice) {
             case 1:
                 if (!open_patient()) running = 0;
                 break;
@@ -1051,8 +1321,9 @@ int main(void)
         }
     }
     while (!save_data()) {
-        puts("1) Retry saving  0) Exit without saving");
-        if (read_menu_choice(1) == 0) return EXIT_SUCCESS;
+        static const char *const labels[] = {"Retry saving", "Exit without saving"};
+        static const int values[] = {1, 0};
+        if (select_menu("Save data", labels, values, 2, 0) <= 0) return EXIT_SUCCESS;
     }
     puts("\nData saved. Goodbye.");
     return EXIT_SUCCESS;
