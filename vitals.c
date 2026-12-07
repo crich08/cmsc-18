@@ -21,12 +21,14 @@
 #define PREVIOUS_METRIC_COUNT 27
 #define LEGACY_METRIC_COUNT 34
 
+/* These values identify which kind of measurements a record contains. */
 enum Section {
     VITALS = 1,
     BLOOD = 2,
     LEGACY_RADIATION = 3
 };
 
+/* A profile stores patient details. A health record stores one dated visit. */
 typedef struct {
     char id[32];
     char name[80];
@@ -195,11 +197,13 @@ static size_t profile_count;
 static size_t record_count;
 static int active_profile = -1;
 
+/* Return the visit label used in menus and reports. */
 static const char *phase_name(int baseline)
 {
     return baseline ? "Baseline" : "Follow-up";
 }
 
+/* Read one line from the terminal and report if it was too long or unavailable. */
 static int read_line(const char *prompt, char *buffer, size_t size)
 {
     size_t length;
@@ -354,6 +358,7 @@ static int find_record(const char *id, const char *date, int section, int baseli
     return -1;
 }
 
+/* Write all profiles and records to the data file. */
 static int save_data(void)
 {
     char temp_path[sizeof(TEMP_DATA_FILE) + 16];
@@ -606,6 +611,7 @@ static int read_menu_choice(int max_choice);
 static void show_dashboard(void);
 static int record_visit(const char *patient_id, int baseline, int selection);
 
+/* Read one measurement, or let the user leave it blank to skip it. */
 static int read_measurement(HealthRecord *record, int column, const char *name, const char *unit)
 {
     double value;
@@ -667,6 +673,7 @@ static int read_reference_details(Profile *profile)
     return 1;
 }
 
+/* Create a patient profile, save it, and optionally enter the first visit. */
 static int register_patient(void)
 {
     Profile profile = {0};
@@ -697,6 +704,7 @@ static int register_patient(void)
     return record_initial_visit(profile.id);
 }
 
+/* Find a saved patient and make that profile active. */
 static int open_patient(void)
 {
     char patient_id[sizeof(profiles[0].id)];
@@ -731,7 +739,7 @@ static int open_patient(void)
     return 1;
 }
 
-/* Collect a whole visit before committing either section to disk. */
+/* Collect the visit first, then save its measurements together. */
 static int record_visit(const char *patient_id, int baseline, int selection)
 {
     char date[11];
@@ -808,6 +816,7 @@ static int record_measurements(const char *patient_id)
     return record_visit(patient_id, choice == 1, selection);
 }
 
+/* Find the newest record of one type. A follow-up wins if dates are equal. */
 static const HealthRecord *latest_record(const char *patient_id, int section)
 {
     const HealthRecord *latest = NULL;
@@ -852,7 +861,7 @@ static void show_vital_signs(const Profile *patient)
     }
 }
 
-/* Average weighted range flags across the CBC results. */
+/* Display the latest CBC and calculate its weighted out-of-range score. */
 static void show_dashboard(void)
 {
     const Profile *patient = &profiles[active_profile];
@@ -992,6 +1001,7 @@ int main(void)
 {
     int running = 1;
 
+    /* Load saved information, then keep showing menus until the user exits. */
     puts("VITAL - Vital Signs and CBC Evaluation (C terminal edition)");
     puts("For classroom use with sample health records.");
 
