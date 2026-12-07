@@ -1,0 +1,676 @@
+// pseudocode: vital - vital signs and cbc evaluation
+
+constant max_profiles       <- 100
+constant max_records        <- 1000
+constant task_count         <- 5
+constant data_file          <- "vitals_data.tsv"
+constant current_version    <- 5
+constant metric_count       <- 32
+constant previous_metrics   <- 27
+constant legacy_metrics     <- 34
+
+declare profile profiles[max_profiles]
+declare health_record records[max_records]
+declare integer profile_count <- 0, record_count <- 0, active_profile <- -1
+
+section vitals <- 1
+section blood  <- 2
+section legacy_radiation <- 3
+
+structure: profile
+    id: text (maximum 31 characters)
+    name: text (maximum 79 characters)
+    card_id: optional text (maximum 47 characters)
+    birthday: optional date in yyyy-mm-dd format
+    reference_sex: 0 unknown, 1 male, 2 female
+    tasks_done: five boolean flags
+end structure
+
+structure: health_record
+    patient_id: text
+    date: date
+    section: vitals or blood
+    baseline: boolean (true means baseline; false means follow-up)
+    values: 32 numbers
+    present: 32 boolean flags
+    acknowledged: 32 boolean flags
+end structure
+
+constant list cbc_tests
+    (column: 7,  name: red blood cell count,   unit: 10^6/uL, weight: 1)
+    (column: 8,  name: white blood cell count, unit: 10^3/uL, weight: 2)
+    (column: 9,  name: hemoglobin,             unit: g/dL,    weight: 2)
+    (column: 10, name: hematocrit,             unit: %,       weight: 1)
+    (column: 11, name: platelet count,         unit: 10^3/uL, weight: 2)
+    (column: 27, name: mcv,                    unit: fL,      weight: 1)
+    (column: 28, name: mch,                    unit: pg,      weight: 1)
+    (column: 29, name: mchc,                   unit: g/dL,    weight: 1)
+    (column: 30, name: rdw,                    unit: %,       weight: 1)
+    (column: 31, name: mpv,                    unit: fL,      weight: 1)
+end constant list
+
+constant list vital_signs
+    (column: 0, name: pulse,                    unit: bpm,         min: 60,   max: 100)
+    (column: 1, name: systolic blood pressure,  unit: mmHg,        min: 90,   max: 120)
+    (column: 2, name: diastolic blood pressure, unit: mmHg,        min: 60,   max: 80)
+    (column: 3, name: oxygen saturation,        unit: %,           min: 95,   max: 100)
+    (column: 4, name: temperature,              unit: C,           min: 36.5, max: 37.3)
+    (column: 5, name: respiratory rate,         unit: breaths/min, min: 12,   max: 18)
+end constant list
+
+constant list newborn_age_codes
+    (-4, birth)
+    (-3, 15 days)
+    (-2, 35 days)
+    (-1, 56 days)
+end constant list
+
+constant list cbc_interval_counts
+    (11, 9, 12, 11, 11, 8, 5, 1, 1, 1)
+end constant list
+
+constant table cbc_intervals
+    // each interval row stores: start age/code, male minimum, male maximum,
+    // female minimum, and female maximum
+
+    red blood cell count:
+        (-4,4.1,5.55,4.12,5.74) (-3,3.16,4.63,3.32,4.8) (-2,3.02,4.22,2.93,3.87)
+        (-1,3.43,4.8,3.45,4.75) (6,4.03,5.07,3.97,5.01) (24,3.89,4.97,3.84,4.92)
+        (36,4,5.1,4,5.1) (72,4.1,5.2,4.1,5.2) (132,4.2,5.3,4.1,5.1)
+        (180,4.3,5.7,3.8,5) (216,4.35,5.65,3.92,5.13)
+
+    white blood cell count:
+        (-4,8,15.4,8.2,14.6) (-3,7.8,15.9,8.4,14.4) (-2,8.1,15,7.1,14.7)
+        (-1,6.5,13.3,6,13.3) (6,6,13.5,6.5,13) (24,5.1,13.4,4.9,13.2)
+        (36,4.4,12.9,4.4,12.9) (72,3.8,10.4,3.8,10.4) (216,3.4,9.6,3.4,9.6)
+
+    hemoglobin:
+        (-4,13.9,19.1,13.4,20) (-3,10,15.3,10.8,14.6) (-2,8.9,12.7,9.2,11.4)
+        (-1,9.6,12.4,9.9,12.4) (6,10.1,12.5,10.2,12.7) (24,10.2,12.7,10.2,12.7)
+        (36,11.4,14.3,11.4,14.3) (72,11.5,14.3,11.5,14.3)
+        (108,11.8,14.7,11.8,14.7) (132,12.4,15.7,11.9,14.8)
+        (180,13.3,16.9,11.9,14.8) (216,13.2,16.6,11.6,15)
+
+    hematocrit:
+        (-4,39.8,53.6,39.6,57.2) (-3,30.5,45,32,44.5) (-2,26.8,37.5,27.7,35.1)
+        (-1,28.6,37.2,29.5,37.1) (6,30.8,37.8,30.9,37.9) (24,31,37.7,31.2,37.8)
+        (36,34,42,34,42) (96,35,43,35,43) (144,38,47,35,43)
+        (192,40,50,35,43) (216,38.3,48.6,35.5,44.9)
+
+    platelet count:
+        (-4,218,419,144,449) (-3,248,586,279,571) (-2,229,562,331,597)
+        (-1,244,529,247,580) (6,206,445,214,459) (24,202,403,189,394)
+        (36,187,445,187,445) (72,187,400,187,400) (120,177,381,177,381)
+        (168,139,320,158,362) (216,135,317,157,371)
+
+    mcv:
+        (0,98,120,98,120) (1,85,123,85,123) (2,77,115,77,115) (3,74,108,74,108)
+        (6,70,90,70,90) (12,75,90,75,90) (60,75,95,75,95) (192,79,99,79,99)
+
+    mch:
+        (0,30,42,30,42) (1,26,38,26,38) (3,24,32,24,32) (60,24,35,24,35)
+        (192,27,32,27,32)
+
+    mchc:
+        (0,32,35,32,35)
+
+    rdw:
+        (0,11.5,15,11.5,15)
+
+    mpv:
+        (0,9,12.2,9,12.2)
+end constant table
+function read_line(prompt, buffer_limit)
+    display prompt
+    read one line from terminal
+    if input ended or terminal read failed then
+        display the applicable input-ended or read-error message
+        return input_ended
+    end if
+    if line is longer than buffer_limit then
+        discard remaining characters through newline
+        display "input is too long; please try again."
+        return retry
+    end if
+    remove trailing line feed and optional carriage return
+    return line
+end function
+
+function read_required(prompt)
+    repeat
+        result <- read_line(prompt)
+        if result = input_ended then return input_ended
+        if result is nonempty text then return result
+        display "a value is required."
+    end repeat
+end function
+
+function safe_text(text)
+    return text contains no tab, line feed, or carriage return
+end function
+
+function parse_finite_number(text)
+    parse a number from the beginning of text
+    allow trailing whitespace only
+    if no number was parsed or other trailing text exists or parse overflowed
+       or result is nan or result is infinite then
+        return invalid
+    end if
+    return parsed number
+end function
+
+function read_number(prompt, optional)
+    repeat
+        text <- read_line(prompt)
+        if text = input_ended then return input_ended
+        if text = retry then continue
+        if optional and text is blank then return skipped
+        number <- parse_finite_number(text)
+        if number is valid then return number
+        display "enter a finite number (or leave blank to skip)."
+    end repeat
+end function
+
+function valid_date(text)
+    if text is not exactly yyyy-mm-dd with hyphens at positions 5 and 8 then return false
+    if any other character is not a digit then return false
+    year, month, day <- values represented in text
+    if year = 0 or month is outside 1..12 then return false
+    days_in_month <- standard number of days for month
+    if month is february and (year divisible by 400 or
+       (year divisible by 4 and not divisible by 100)) then
+        days_in_month <- 29
+    end if
+    return day is between 1 and days_in_month
+end function
+
+function read_date(prompt)
+    repeat
+        date <- read_required(prompt)
+        if date = input_ended then return input_ended
+        if valid_date(date) then return date
+        display "use a valid calendar date in yyyy-mm-dd format."
+    end repeat
+end function
+
+function date_day(date)
+    convert date's year, month, and day to the source program's gregorian serial day
+    number (shift january/february into the prior year, then apply leap-year arithmetic)
+    return day number
+end function
+
+function age_in_months(birthday, visit_date)
+    months <- (visit year - birth year) * 12 + visit month - birth month
+    if visit day < birth day then months <- months - 1
+    return months
+end function
+
+function find_profile(id)
+    for each profile index from 0 through profile_count - 1
+        if profiles[index].id = id then return index
+    end for
+    return not_found
+end function
+
+function find_record(id, date, section, phase)
+    for each record index from 0 through record_count - 1
+        if record patient id, date, section, and phase all match then return index
+    end for
+    return not_found
+end function
+
+// data loading
+function load_data
+    open data_file for reading
+    if file does not exist then return success with empty data
+    if another open error occurs then report error; return failure
+
+    read first line
+    if no line is readable then report empty/unreadable file; close; return failure
+    remove line ending
+    version <- version specified by vital header
+    if header is not vital version 1, 2, 3, 4, or 5 then
+        report unsupported format; close; return failure
+    end if
+
+    line_number <- 1
+    while another line can be read
+        line_number <- line_number + 1
+        if line is too long then go to invalid_line
+        remove line ending
+        if line is blank then continue
+        fields <- split line on tab characters
+        if fields exceed supported maximum then go to invalid_line
+
+        if fields[0] = "p" then
+            expected_count <- 4 for version 1; 6 for version 2;
+                             5 for version 3; 7 for versions 4 and 5
+            if field count differs or profile capacity is full or id/name too long
+               or id already exists then go to invalid_line
+            create profile and copy id and name
+            if version >= 2 then
+                read card id and five task bits
+                in version 2 these are fields 4 and 5; otherwise fields 3 and 4
+                treat card id "-" as absent
+                require task-bit string length = 5 and every bit is 0 or 1
+            end if
+            if version >= 4 then
+                read birthday from field 5; "-" means absent
+                validate any supplied birthday
+                require field 6 to contain exactly one digit from 0 through 2
+                store reference sex
+            end if
+            add profile to memory
+
+        else if fields[0] = "r" then
+            stored_count <- 34 for versions 1-2; 27 for versions 3-4; 32 for version 5
+            retained_count <- 27 for versions 1-4; 32 for version 5
+            expected_count <- 4 + stored_count for version 1;
+                             otherwise 6 + stored_count
+            if count/capacity/id length/date/profile checks fail then go to invalid_line
+            require section to be vitals or blood; for versions before 3,
+                permit legacy_radiation but discard that record and continue
+            version 1 phase defaults to baseline
+            for later versions, require phase to be exactly 0 or 1
+            for each retained metric:
+                if field is "na" then leave metric absent
+                else parse finite number; if invalid go to invalid_line
+                     store value and mark present
+                end if
+            end for
+            for version >= 2:
+                require acknowledgement string length = stored_count
+                require all bits are 0 or 1
+                copy bits for retained metrics
+            end if
+            add record to memory
+        else
+            go to invalid_line
+        end if
+    end while
+
+    if read or close failed then report error; return failure
+    return success
+
+invalid_line:
+    report data_file, line_number, and "invalid data; refusing to load this file"
+    close file
+    return failure
+end function
+
+// data saving
+function save_data
+    for attempt <- 0 to 99
+        temp_path <- data_file + ".tmp." + attempt
+        open temp_path exclusively without overwriting an existing file
+        if open succeeds then break
+        if failure is not "already exists" then break
+    end for
+    if no temporary file opened then report error; return failure
+
+    write header "vital" and version 5
+    for each profile
+        encode five task flags as five characters, each 0 or 1
+        write p row: id, name, card id or "-", task bits, birthday or "-", reference sex
+    end for
+    for each health record
+        write r row: patient id, date, section, baseline/follow-up flag
+        for metric <- 0 to 31
+            write value with 17 significant digits if present; otherwise write "na"
+            append corresponding acknowledgement bit
+        end for
+        write all 32 acknowledgement bits and line ending
+    end for
+
+    if any write fails or close fails then
+        report error; close if needed; remove temporary file; return failure
+    end if
+    atomically replace data_file with completed temporary file
+    if replacement fails then report error; remove temporary file; return failure
+    return success
+end function
+
+// measurement entry and patient management
+function read_measurement(record, column, name, unit)
+    repeat
+        value <- read_number(name + " (" + unit + "): ", optional = true)
+        if value = input_ended or value = skipped then return value
+        if value >= 0 and (unit is not percent or value <= 100) then
+            record.values[column] <- value
+            record.present[column] <- true
+            return entered
+        end if
+        if unit is percent then display "enter a percentage from 0 to 100."
+        else display "enter a nonnegative result."
+    end repeat
+end function
+
+function read_measurements(record)
+    is_cbc <- (record.section = blood)
+    if is_cbc then
+        display cbc entry heading and explain blank skips a field
+        display wbc and platelets use thousands/uL (example: 7.5 means 7,500/uL)
+        tests <- cbc_tests
+    else
+        display vital-sign entry heading and explain blank skips a field
+        tests <- vital_signs
+    end if
+    changed <- false
+    for each test in tests, in listed order
+        result <- read_measurement(record, test column, test name, test unit)
+        if result = input_ended then return input_ended
+        if result = entered then changed <- true
+    end for
+    if changed then return changed else return no_change
+end function
+
+function select_measurements
+    display "1 cbc; 2 vital signs; 3 both; 0 skip entry"
+    return read_menu_choice(3)
+end function
+
+function read_reference_details(profile)
+    birthday <- read_date("birthday (yyyy-mm-dd): ")
+    if birthday = input_ended then return failure
+    display "sex used for cbc reference ranges: 1 male; 2 female; 0 unknown/prefer not to specify"
+    profile.reference_sex <- read_menu_choice(2)
+    profile.birthday <- birthday
+    return success
+end function
+
+function register_patient
+    if profile_count >= max_profiles then display "profile storage is full."; return success
+    number <- 1
+    repeat
+        id <- "p" followed by number padded to three digits
+        number <- number + 1
+    until find_profile(id) = not_found
+    display assigned id
+    name <- read_required("patient name: ")
+    if name = input_ended then return failure
+    if not safe_text(name) then display tabs/line breaks not allowed; return success
+    create temporary profile with id and name
+    if read_reference_details(profile) fails then return failure
+    add profile to memory
+    if save_data fails then remove newly added profile; return success
+    set new profile as active
+    display "patient profile created and opened."
+    return record_initial_visit(profile.id)
+end function
+
+function open_patient
+    if there are no profiles then display registration guidance; return success
+    display each saved patient id and name
+    id <- read_required("enter a patient id from the list: ")
+    if id = input_ended then return failure
+    index <- find_profile(id)
+    if index = not_found then display no matching patient; return success
+    if selected profile has no birthday then
+        save a copy of selected profile
+        display request to add birthday and reference setting
+        if read_reference_details fails or save_data fails then
+            restore saved profile copy
+            return appropriate failure/success status
+        end if
+    end if
+    set selected profile as active
+    display that patient's record is open
+    return success
+end function
+
+function record_initial_visit(patient_id)
+    selection <- select_measurements()
+    if selection = 0 then return success
+    return record_visit(patient_id, baseline = true, selection)
+end function
+
+function record_measurements(patient_id)
+    selection <- select_measurements()
+    if selection = 0 then return success
+    display "1 baseline; 2 follow-up; 0 return"
+    choice <- read_menu_choice(2)
+    if choice = 0 then return success
+    return record_visit(patient_id, baseline = (choice = 1), selection)
+end function
+
+function record_visit(patient_id, baseline, selection)
+    patient <- active profile
+    repeat
+        date <- read_date("visit date (yyyy-mm-dd): ")
+        if date = input_ended then return failure
+        if date < patient.birthday then display "visit date must be on or after the birthday."
+    until date >= patient.birthday
+
+    candidates <- empty list
+    original_record_count <- record_count
+    for section in [vitals, blood]
+        if selection is cbc-only and section is not blood then continue
+        if selection is vitals-only and section is not vitals then continue
+        index <- find_record(patient_id, date, section, baseline)
+        if index exists then candidate <- copy existing record
+        else candidate <- new empty record with patient_id, date, section, baseline
+        result <- read_measurements(candidate)
+        if result = input_ended then return failure without committing any candidate
+        if result = changed then add candidate and its existing index (if any)
+    end for
+
+    if candidates is empty then display "no new measurements entered."; return success
+    if number of new candidates > max_records - record_count then
+        display "health record storage is full."
+        return success
+    end if
+    save copies of records that will be overwritten
+    apply every candidate to memory; append new candidates
+    if save_data fails then
+        restore overwritten records
+        restore original_record_count
+        return success
+    end if
+    display "measurements saved."
+    show_dashboard()
+    return success
+end function
+
+function latest_record(patient_id, section)
+    latest <- none
+    for each record
+        if patient id or section differs then continue
+        if latest is none or record date is later than latest date or
+           (dates equal and record is follow-up) then latest <- record
+    end for
+    return latest
+end function
+
+// display and evaluation
+procedure show_vital_signs(patient)
+    record <- latest_record(patient.id, vitals)
+    display "vital signs"
+    if record is none then display "no vital signs recorded."; return
+    display record date and baseline/follow-up phase
+    adult <- birthday is known and age_in_months(birthday, record.date) >= 216
+    if adult then cite medlineplus adult ranges
+    else explain adult ranges are omitted for this visit
+    for each sign in vital_signs
+        if record.present[sign.column] is false then display sign name and "not entered"; continue
+        value <- record.values[sign.column]
+        display sign name, value to 2 decimals, and unit
+        if adult then
+            if value < sign.minimum then status <- low
+            else if value > sign.maximum then status <- high
+            else status <- normal
+            display status and range
+        end if
+    end for
+end procedure
+
+procedure show_dashboard
+    patient <- active profile
+    record <- latest_record(patient.id, blood)
+    show_vital_signs(patient)
+    display cbc heading with patient name and id
+    if record is none then display "no cbc results available."; return
+    display test date and phase
+    has_reference <- birthday known and reference_sex is 1 or 2 and record.date >= birthday
+    if has_reference then
+        age <- age_in_months(birthday, record.date)
+        age_band <- age
+        if age < 6 then
+            days <- date_day(record.date) - date_day(birthday)
+            if days < 15 then age_band <- -4
+            else if days < 35 then age_band <- -3
+            else if days < 56 then age_band <- -2
+            else age_band <- -1
+        end if
+        display age in years/months, male/female reference, and mayo clinic laboratories
+    else
+        display that cbc scoring needs known reference sex and test date on/after birthday
+    end if
+    cite michigan medicine mlabs for additional cbc indices
+
+    out_of_range_weight <- 0
+    total_weight <- 0
+    entered_count <- 0
+    for test_index from 0 through 9
+        test <- cbc_tests[test_index]
+        display test name
+        if record.present[test.column] is false then display "not entered"; continue
+        value <- record.values[test.column]
+        entered_count <- entered_count + 1
+        if not has_reference then display value, unit, "unrated"; continue
+        if test_index < 5 then reference_age <- age_band
+        else reference_age <- age
+        interval <- first interval for this test
+        for each subsequent interval in age order
+            if interval.start_age <= reference_age then use this interval
+        end for
+        if reference sex is male then use interval male minimum and maximum
+        else use interval female minimum and maximum
+        if value < minimum then status <- low
+        else if value > maximum then status <- high
+        else status <- normal
+        display value to 3 decimals, unit, status, and normal range
+        total_weight <- total_weight + test.weight
+        if status is low or high then out_of_range_weight <- out_of_range_weight + test.weight
+    end for
+
+    display entered_count out of 10
+    if not has_reference and entered_count > 0 then
+        display "no applicable reference profile."; return
+    end if
+    if total_weight = 0 then display "insufficient results."; return
+    display 100 * out_of_range_weight / total_weight as percentage and weighted counts
+    if entered_count < 10 then category <- "incomplete cbc"
+    else if 2 * out_of_range_weight >= total_weight then category <- "critical condition"
+    else if out_of_range_weight > 0 then category <- "relatively fine"
+    else category <- "absolutely healthy"
+    display final category
+    explain that categories use the project scoring rule and cbc alone cannot establish
+    overall health
+end procedure
+
+procedure show_history
+    patient_id <- active profile id
+    found <- false
+    display "measurement history"
+    for each record in stored order
+        if record.patient_id != patient_id then continue
+        found <- true
+        if record.section = blood then tests <- cbc_tests; label <- "cbc"
+        else tests <- vital_signs; label <- "vital signs"
+        display record date, label, and baseline/follow-up phase
+        for each test in tests
+            if record.present[test.column] then
+                display test name, value to 3 decimals, and unit
+            end if
+        end for
+    end for
+    if not found then display "no measurements found."
+end procedure
+
+function read_menu_choice(maximum)
+    repeat
+        text <- read_line("select: ")
+        if input ended then return 0
+        parse entire text as integer, allowing surrounding whitespace only
+        if parsing succeeded and integer is between 0 and maximum then return integer
+        display "enter a number from 0 to " + maximum
+    end repeat
+end function
+
+function main_menu
+    display "main menu"
+    display "1 open a saved patient"
+    display "2 register a patient and enter measurements"
+    display "0 save and exit"
+    choice <- read_menu_choice(2)
+
+    if choice = 1 then
+        if open_patient() = failure then return exit
+        return continue
+    else if choice = 2 then
+        if register_patient() = failure then return exit
+        return continue
+    else
+        return exit
+    end if
+end function
+
+function patient_menu(patient_id)
+    display "patient record - " + active profile name
+    display "1 view vital signs and cbc evaluation"
+    display "2 enter or update measurements"
+    display "3 view past measurements"
+    display "4 return to main menu"
+    display "0 save and exit"
+    choice <- read_menu_choice(4)
+
+    if choice = 1 then
+        show_dashboard()
+        return continue
+    else if choice = 2 then
+        if record_measurements(patient_id) = failure then return exit
+        return continue
+    else if choice = 3 then
+        show_history()
+        return continue
+    else if choice = 4 then
+        active_profile <- none
+        return continue
+    else
+        return exit
+    end if
+end function
+
+function save_before_exit
+    while save_data() fails
+        display "1 retry saving; 0 exit without saving"
+        if read_menu_choice(1) = 0 then return success
+    end while
+    display "data saved. goodbye."
+    return success
+end function
+
+start
+    display "vital - vital signs and cbc evaluation (c terminal edition)"
+    display "for classroom use with sample health records."
+
+    while load_data() fails
+        display "1 retry loading patient data; 0 exit"
+        if read_menu_choice(1) = 0 then return success
+        clear profiles, records, profile_count, and record_count
+    end while
+
+    running <- true
+    while running
+        if active_profile exists then
+            result <- patient_menu(profiles[active_profile].id)
+        else
+            result <- main_menu()
+        end if
+        if result = exit then running <- false
+    end while
+
+    save_before_exit()
+    return success
+end
+
