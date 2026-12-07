@@ -21,14 +21,14 @@
 #define PREVIOUS_METRIC_COUNT 27
 #define LEGACY_METRIC_COUNT 34
 
-/* These values identify which kind of measurements a record contains. */
+/* Mao ni ang basehan nsa nga measurement ang ihatag sa value nga gi butang */
 enum Section {
     VITALS = 1,
     BLOOD = 2,
     LEGACY_RADIATION = 3
 };
 
-/* A profile stores patient details. A health record stores one dated visit. */
+/* Profile ni sa mga masakiton, nya ma bag o pag i save */
 typedef struct {
     char id[32];
     char name[80];
@@ -55,8 +55,8 @@ typedef struct {
     int weight;
 } CbcTest;
 
-/* Keep the original TSV columns so existing patient files can still be read.
-   Reference intervals: Mayo Clinic Laboratories and Michigan Medicine MLabs. */
+/* Kani pang sort rani sa Temporary memory aron di masaag ang numbers.
+  Reference ang kay naa sa reference, Char!! */
 static const CbcTest cbc_tests[] = {
     {7,  "Red Blood Cell Count",   "10^6/uL", 1},
     {8,  "White Blood Cell Count", "10^3/uL", 2},
@@ -76,8 +76,7 @@ typedef struct {
     double male_min, male_max, female_min, female_max;
 } CbcInterval;
 
-/* Starting ages are completed months, except the four infant bands:
-   -4 = birth, -3 = 15 days, -2 = 35 days, -1 = 56 days. */
+/* Mga edad sa pasyente */
 static const CbcInterval cbc_intervals[CBC_TEST_COUNT][12] = {
     {
         {-4, 4.1, 5.55, 4.12, 5.74},
@@ -143,7 +142,7 @@ static const CbcInterval cbc_intervals[CBC_TEST_COUNT][12] = {
         {168, 139, 320, 158, 362},
         {216, 135, 317, 157, 371}
     },
-    /* Additional CBC indices from Michigan Medicine MLabs. */
+    /* Additional info ramani extra parameters */
     {
         {0, 98, 120, 98, 120},
         {1, 85, 123, 85, 123},
@@ -180,7 +179,7 @@ typedef struct {
     double min, max;
 } VitalSign;
 
-/* Resting adult reference ranges from MedlinePlus. */
+/* Kanang way gibuhat nga tao mao ni signs */
 static const VitalSign vital_signs[] = {
     {0, "Pulse",                    "bpm",         60, 100},
     {1, "Systolic blood pressure",  "mmHg",        90, 120},
@@ -203,7 +202,7 @@ static const char *phase_name(int baseline)
     return baseline ? "Baseline" : "Follow-up";
 }
 
-/* Read one line from the terminal and report if it was too long or unavailable. */
+/* pagmadugay ug type kay mo return */
 static int read_line(const char *prompt, char *buffer, size_t size)
 {
     size_t length;
@@ -316,7 +315,7 @@ static int read_date(const char *prompt, char date[11])
     }
 }
 
-/* Convert a calendar date to a day number for the newborn week bands. */
+/* Katung calendar date */
 static long date_day(const char *date)
 {
     int year = atoi(date);
@@ -358,13 +357,13 @@ static int find_record(const char *id, const char *date, int section, int baseli
     return -1;
 }
 
-/* Write all profiles and records to the data file. */
+/* Kani kay ibutang niya ang tanan records sa bag o nga file */
 static int save_data(void)
 {
     char temp_path[sizeof(TEMP_DATA_FILE) + 16];
     FILE *file = NULL;
 
-    /* Reserve a staging file without touching any leftover or active saves. */
+    /* staging file rani */
     for (unsigned int attempt = 0; attempt < 100; attempt++) {
         snprintf(temp_path, sizeof(temp_path), "%s.%u", TEMP_DATA_FILE, attempt);
 #ifdef _WIN32
@@ -446,7 +445,7 @@ write_error:
     return 0;
 }
 
-/* Read saved patient records, including older versions of the file. */
+/* Ipakita ra niya usab ang value nga gi save. */
 static int load_data(void)
 {
     char line[4096];
@@ -554,7 +553,7 @@ static int load_data(void)
                  !(version < 3 && section == LEGACY_RADIATION))) {
                 goto invalid_line;
             }
-            /* Keep the vital signs and blood results from older data files. */
+            /* Ang mga bag o nga vital sign kay malahi sa karaan */
             if (section == LEGACY_RADIATION) continue;
             strcpy(record.patient_id, fields[1]);
             strcpy(record.date, fields[2]);
@@ -611,7 +610,7 @@ static int read_menu_choice(int max_choice);
 static void show_dashboard(void);
 static int record_visit(const char *patient_id, int baseline, int selection);
 
-/* Read one measurement, or let the user leave it blank to skip it. */
+/* tubag or dile sa measurement */
 static int read_measurement(HealthRecord *record, int column, const char *name, const char *unit)
 {
     double value;
@@ -673,7 +672,7 @@ static int read_reference_details(Profile *profile)
     return 1;
 }
 
-/* Create a patient profile, save it, and optionally enter the first visit. */
+/* pag register patient */
 static int register_patient(void)
 {
     Profile profile = {0};
@@ -682,7 +681,7 @@ static int register_patient(void)
         puts("Profile storage is full.");
         return 1;
     }
-    /* Choose the first unused ID, including when earlier IDs were entered manually. */
+    /* tig assign ug id. */
     int number = 1;
     do {
         snprintf(profile.id, sizeof(profile.id), "P%03d", number++);
@@ -704,7 +703,7 @@ static int register_patient(void)
     return record_initial_visit(profile.id);
 }
 
-/* Find a saved patient and make that profile active. */
+/* tig pangia sa patient id */
 static int open_patient(void)
 {
     char patient_id[sizeof(profiles[0].id)];
@@ -739,7 +738,7 @@ static int open_patient(void)
     return 1;
 }
 
-/* Collect the visit first, then save its measurements together. */
+/* Save sa session tas pwede magamit later. */
 static int record_visit(const char *patient_id, int baseline, int selection)
 {
     char date[11];
@@ -861,7 +860,7 @@ static void show_vital_signs(const Profile *patient)
     }
 }
 
-/* Display the latest CBC and calculate its weighted out-of-range score. */
+/* kung di masakto ang patient kay i display ani */
 static void show_dashboard(void)
 {
     const Profile *patient = &profiles[active_profile];
@@ -1001,11 +1000,11 @@ int main(void)
 {
     int running = 1;
 
-    /* Load saved information, then keep showing menus until the user exits. */
+    /* kung unsay nabilin sa user iyang i load */
     puts("VITAL - Vital Signs and CBC Evaluation (C terminal edition)");
     puts("For classroom use with sample health records.");
 
-    /* A failed load may leave partial data in memory. Retry from an empty state. */
+    /* pag partial memory ray ma return kani i retry ani */
     while (!load_data()) {
         puts("1) Retry loading patient data  0) Exit");
         if (read_menu_choice(1) == 0) return EXIT_SUCCESS;
